@@ -1,0 +1,609 @@
+CREATE OR REPLACE TABLE CORTEX_RAG_DB.RAG_SCHEMA.RAG_DOCUMENT_TYPE (
+    TYPEID NUMBER(38,0) AUTOINCREMENT START 1 INCREMENT 1,
+    TYPE_NAME VARCHAR(100) NOT NULL,
+    TYPE_DESCRIPTION VARCHAR(500),
+    CHUNKING_FUNCTION VARCHAR(100),
+    CHUNK_SIZE NUMBER(38,0) DEFAULT 1000,
+    CHUNK_OVERLAP NUMBER(38,0) DEFAULT 100,
+    IS_ACTIVE BOOLEAN DEFAULT TRUE,
+    CREATED_AT TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+    PRIMARY KEY (TYPEID)
+);
+
+create or replace TABLE CORTEX_RAG_DB.RAG_SCHEMA.QUERY_LOGS (
+	QUERY_ID VARCHAR(36) NOT NULL DEFAULT UUID_STRING(),
+	USER_QUERY VARCHAR(16777216),
+	RETRIEVED_CHUNKS NUMBER(38,0),
+	RESPONSE_TEXT VARCHAR(16777216),
+	EXECUTION_TIME_MS FLOAT,
+	MODEL_USED VARCHAR(100),
+	CREATED_AT TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+	primary key (QUERY_ID)
+);
+
+create or replace TABLE CORTEX_RAG_DB.RAG_SCHEMA.DOCUMENT_STAGING (
+	STAGING_ID VARCHAR(36) NOT NULL DEFAULT UUID_STRING(),
+	DOC_NAME VARCHAR(500),
+	DOC_TYPE VARCHAR(50),
+	CONTENT VARCHAR(16777216),
+	UPLOADED_AT TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+	PROCESSED BOOLEAN DEFAULT FALSE,
+	DOCUMENT_TYPE_ID NUMBER(38,0) DEFAULT 1,
+	primary key (STAGING_ID),
+	constraint FK_DOCUMENT_TYPE foreign key (DOCUMENT_TYPE_ID) references CORTEX_RAG_DB.RAG_SCHEMA.RAG_DOCUMENT_TYPE(TYPEID)
+);
+
+create or replace TABLE CORTEX_RAG_DB.RAG_SCHEMA.DOCUMENTS (
+	DOC_ID VARCHAR(36) NOT NULL DEFAULT UUID_STRING(),
+	DOC_NAME VARCHAR(500),
+	DOC_TYPE VARCHAR(50),
+	CONTENT VARCHAR(16777216),
+	CHUNK_TEXT VARCHAR(16777216),
+	CHUNK_INDEX NUMBER(38,0),
+	TOTAL_CHUNKS NUMBER(38,0),
+	EMBEDDING VECTOR(FLOAT, 768),
+	METADATA VARIANT,
+	CREATED_AT TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+	UPDATED_AT TIMESTAMP_NTZ(9) DEFAULT CURRENT_TIMESTAMP(),
+	primary key (DOC_ID)
+);
+
+create or replace view CORTEX_RAG_DB.RAG_SCHEMA.DOCUMENT_STATS(
+	DOC_NAME,
+	CHUNK_COUNT,
+	AVG_CHUNK_LENGTH,
+	FIRST_INDEXED,
+	LAST_UPDATED
+) as
+SELECT 
+    doc_name,
+    COUNT(*) as chunk_count,
+    AVG(LENGTH(chunk_text)) as avg_chunk_length,
+    MIN(created_at) as first_indexed,
+    MAX(updated_at) as last_updated
+FROM documents
+GROUP BY doc_name
+ORDER BY last_updated DESC;
+
+create or replace view CORTEX_RAG_DB.RAG_SCHEMA.QUERY_ANALYTICS(
+	QUERY_DATE,
+	TOTAL_QUERIES,
+	AVG_RESPONSE_TIME_MS,
+	AVG_CHUNKS_RETRIEVED,
+	MODEL_USED
+) as
+SELECT 
+    DATE(created_at) as query_date,
+    COUNT(*) as total_queries,
+    AVG(execution_time_ms) as avg_response_time_ms,
+    AVG(retrieved_chunks) as avg_chunks_retrieved,
+    model_used
+FROM query_logs
+GROUP BY DATE(created_at), model_used;
+
+create or replace view CORTEX_RAG_DB.RAG_SCHEMA.QUICK_SEARCH(
+	DOC_NAME,
+	CHUNK_TEXT,
+	CHUNK_INDEX,
+	METADATA
+) as
+SELECT 
+    doc_name,
+    chunk_text,
+    chunk_index,
+    metadata
+FROM documents;
+
+CREATE OR REPLACE PROCEDURE CORTEX_RAG_DB.RAG_SCHEMA.PROCESS_STAGED_DOCUMENTS_TYPED()
+RETURNS VARCHAR
+LANGUAGE SQL
+AS $$
+DECLARE
+    resume_count INTEGER DEFAULT 0;
+    general_count INTEGER DEFAULT 0;
+    total_chunks_var INTEGER;
+    staging_id_var VARCHAR;
+    doc_name_var VARCHAR;
+    doc_type_var VARCHAR;
+    content_var VARCHAR;
+    type_name_var VARCHAR;
+    chunk_size_var INTEGER;
+    chunk_overlap_var INTEGER;
+BEGIN
+    -- Create resultset of documents to process
+    LET docs RESULTSET := (
+        SELECT s.staging_id, s.doc_name, s.doc_type, s.content, t.type_name, t.chunk_size, t.chunk_overlap
+        FROM document_staging s
+        JOIN rag_document_type t ON s.document_type_id = t.typeid
+        WHERE s.processed = FALSE AND t.is_active = TRUE
+    );
+    
+    -- Create cursor from resultset
+    LET c CURSOR FOR docs;
+    
+    -- Loop through each document
+    FOR record IN c DO
+        staging_id_var := record.staging_id;
+        doc_name_var := record.doc_name;
+        doc_type_var := record.doc_type;
+        content_var := record.content;
+        type_name_var := record.type_name;
+        chunk_size_var := record.chunk_size;
+        chunk_overlap_var := record.chunk_overlap;
+        
+        IF (type_name_var = 'Resume') THEN
+            -- Get total chunks for resume
+            SELECT COUNT(*) INTO total_chunks_var
+            FROM TABLE(RAG_SCHEMA.CHUNK_RESUME_SIMPLE(:content_var));
+            
+            -- Insert resume chunks
+            INSERT INTO documents (doc_name, doc_type, content, chunk_text, chunk_index, total_chunks, embedding, metadata)
+            SELECT 
+                :doc_name_var,
+                :doc_type_var,
+                :content_var,
+                chunk_text,
+                chunk_index,
+                :total_chunks_var,
+                SNOWFLAKE.CORTEX.EMBED_TEXT_768('snowflake-arctic-embed-m', chunk_text),
+                OBJECT_CONSTRUCT('chunking_method', 'resume_sections', 'section_name', section_name, 'document_type', 'Resume')
+            FROM TABLE(RAG_SCHEMA.CHUNK_RESUME_SIMPLE(:content_var));
+            
+            resume_count := resume_count + 1;
+            
+        ELSEIF (type_name_var = 'General') THEN
+            -- Get total chunks for general doc
+            SELECT COUNT(*) INTO total_chunks_var
+            FROM TABLE(RAG_SCHEMA.CHUNK_TEXT_PYTHON(:content_var, :chunk_size_var, :chunk_overlap_var));
+            
+            -- Insert general chunks
+            INSERT INTO documents (doc_name, doc_type, content, chunk_text, chunk_index, total_chunks, embedding, metadata)
+            SELECT 
+                :doc_name_var,
+                :doc_type_var,
+                :content_var,
+                chunk_text,
+                chunk_index,
+                :total_chunks_var,
+                SNOWFLAKE.CORTEX.EMBED_TEXT_768('snowflake-arctic-embed-m', chunk_text),
+                OBJECT_CONSTRUCT('chunking_method', 'general', 'document_type', 'General', 'chunk_size', :chunk_size_var, 'chunk_overlap', :chunk_overlap_var)
+            FROM TABLE(RAG_SCHEMA.CHUNK_TEXT_PYTHON(:content_var, :chunk_size_var, :chunk_overlap_var));
+            
+            general_count := general_count + 1;
+        END IF;
+        
+        -- Mark individual document as processed
+        UPDATE document_staging 
+        SET processed = TRUE 
+        WHERE staging_id = :staging_id_var;
+        
+    END FOR;
+    
+    RETURN 'Processed ' || resume_count || ' resumes and ' || general_count || ' general documents';
+END;
+$$;
+
+CREATE OR REPLACE PROCEDURE CORTEX_RAG_DB.RAG_SCHEMA.PROCESS_RESUME_MANUAL("DOCUMENT_NAME" VARCHAR)
+RETURNS VARCHAR
+LANGUAGE SQL
+AS '
+DECLARE
+    doc_content VARCHAR;
+    chunk_count INTEGER DEFAULT 0;
+BEGIN
+    -- Get the document content
+    SELECT content INTO doc_content 
+    FROM document_staging 
+    WHERE doc_name = :DOCUMENT_NAME;
+    
+    -- Clear existing chunks
+    DELETE FROM documents WHERE doc_name = :DOCUMENT_NAME;
+    
+    -- Process using cursor for the chunks
+    INSERT INTO documents (doc_name, doc_type, content, chunk_text, chunk_index, total_chunks, embedding, metadata)
+    SELECT 
+        s.doc_name,
+        s.doc_type,
+        s.content,
+        chunks.chunk_text,
+        chunks.chunk_index,
+        (SELECT COUNT(*) FROM TABLE(RAG_SCHEMA.CHUNK_RESUME_SIMPLE(s.content))),
+        SNOWFLAKE.CORTEX.EMBED_TEXT_768(''snowflake-arctic-embed-m'', chunks.chunk_text),
+        OBJECT_CONSTRUCT(''chunking_method'', ''resume_sections'', ''section_name'', chunks.section_name, ''document_type'', ''Resume'')
+    FROM document_staging s
+    WHERE s.doc_name = :DOCUMENT_NAME
+      AND s.content = :doc_content;
+    
+    -- Get the actual count
+    SELECT COUNT(*) INTO chunk_count 
+    FROM documents 
+    WHERE doc_name = :DOCUMENT_NAME;
+    
+    -- Mark as processed
+    UPDATE document_staging SET processed = TRUE WHERE doc_name = :DOCUMENT_NAME;
+    
+    RETURN ''Processed '' || :DOCUMENT_NAME || '' into '' || chunk_count || '' section-based chunks'';
+END;
+';
+
+CREATE OR REPLACE PROCEDURE CORTEX_RAG_DB.RAG_SCHEMA.SEARCH_DOCUMENTS("QUERY_TEXT" VARCHAR, "TOP_K" NUMBER(38,0), "MIN_SIMILARITY" FLOAT)
+RETURNS TABLE ("DOC_NAME" VARCHAR, "CHUNK_TEXT" VARCHAR, "CHUNK_INDEX" NUMBER(38,0), "SIMILARITY_SCORE" FLOAT, "METADATA" VARIANT)
+LANGUAGE SQL
+EXECUTE AS OWNER
+AS '
+BEGIN
+    LET result_set RESULTSET := (
+        SELECT 
+            doc_name,
+            chunk_text,
+            chunk_index,
+            VECTOR_COSINE_SIMILARITY(
+                embedding, 
+                SNOWFLAKE.CORTEX.EMBED_TEXT_768(''snowflake-arctic-embed-m'', :query_text)
+            ) as similarity_score,
+            metadata
+        FROM documents
+        WHERE VECTOR_COSINE_SIMILARITY(
+                embedding, 
+                SNOWFLAKE.CORTEX.EMBED_TEXT_768(''snowflake-arctic-embed-m'', :query_text)
+            ) >= :min_similarity
+        ORDER BY similarity_score DESC
+        LIMIT :top_k
+    );
+    
+    RETURN TABLE(result_set);
+END;
+';
+
+CREATE OR REPLACE PROCEDURE CORTEX_RAG_DB.RAG_SCHEMA.PROCESS_STAGED_DOCUMENTS("CHUNK_SIZE" NUMBER(38,0) DEFAULT 1000, "CHUNK_OVERLAP" NUMBER(38,0) DEFAULT 200)
+RETURNS VARCHAR
+LANGUAGE SQL
+EXECUTE AS CALLER
+AS '
+DECLARE
+    processed_count INTEGER DEFAULT 0;
+    total_chunks INTEGER DEFAULT 0;
+    staging_id_var VARCHAR;
+    doc_name_var VARCHAR;
+    doc_type_var VARCHAR;
+    content_var TEXT;
+BEGIN
+    -- Create a resultset of unprocessed documents
+    LET rs RESULTSET := (
+        SELECT staging_id, doc_name, doc_type, content 
+        FROM document_staging 
+        WHERE processed = FALSE
+    );
+    
+    -- Cursor to iterate through unprocessed documents
+    LET c1 CURSOR FOR rs;
+    
+    -- Loop through each document
+    FOR record IN c1 DO
+        staging_id_var := record.staging_id;
+        doc_name_var := record.doc_name;
+        doc_type_var := record.doc_type;
+        content_var := record.content;
+        
+        -- Insert chunks with embeddings
+        INSERT INTO documents (
+            doc_name, 
+            doc_type, 
+            content, 
+            chunk_text, 
+            chunk_index, 
+            total_chunks,
+            embedding
+        )
+        SELECT 
+            :doc_name_var,
+            :doc_type_var,
+            :content_var,
+            chunks.chunk_text,
+            chunks.chunk_index,
+            (SELECT COUNT(*) FROM TABLE(chunk_text_python(:content_var, :chunk_size, :chunk_overlap))),
+            SNOWFLAKE.CORTEX.EMBED_TEXT_768(''snowflake-arctic-embed-m'', chunks.chunk_text)
+        FROM TABLE(chunk_text_python(:content_var, :chunk_size, :chunk_overlap)) chunks;
+        
+        -- Mark as processed
+        UPDATE document_staging 
+        SET processed = TRUE 
+        WHERE staging_id = :staging_id_var;
+        
+        processed_count := processed_count + 1;
+    END FOR;
+    
+    SELECT COUNT(*) INTO :total_chunks FROM documents;
+    
+    RETURN ''Processed '' || processed_count || '' documents with '' || total_chunks || '' total chunks'';
+END;
+';
+
+CREATE OR REPLACE PROCEDURE CORTEX_RAG_DB.RAG_SCHEMA.EXECUTE_RAG("USER_QUESTION" VARCHAR, "TOP_K" NUMBER(38,0) DEFAULT 5, "MODEL_NAME" VARCHAR DEFAULT 'llama3-8b')
+RETURNS TABLE ("ANSWER" VARCHAR, "SOURCES" ARRAY)
+LANGUAGE SQL
+EXECUTE AS OWNER
+AS '
+DECLARE
+    start_time TIMESTAMP;
+    end_time TIMESTAMP;
+    rag_result RESULTSET;
+    
+    -- Variables to hold the output for logging
+    final_answer TEXT;
+    final_sources ARRAY;
+    chunks_retrieved INTEGER;
+BEGIN
+    -- 1. Start Timer
+    start_time := CURRENT_TIMESTAMP();
+
+    -- 2. Run the RAG Function
+    rag_result := (
+        SELECT answer, sources 
+        FROM TABLE(ask_question(:user_question, :top_k, :model_name))
+    );
+    
+    -- 3. Extract results into variables for logging
+    LET c1 CURSOR FOR rag_result;
+    OPEN c1;
+    FETCH c1 INTO final_answer, final_sources;
+    CLOSE c1;
+
+    -- 4. Calculate chunks count (based on sources array length)
+    chunks_retrieved := ARRAY_SIZE(final_sources);
+
+    -- 5. Stop Timer
+    end_time := CURRENT_TIMESTAMP();
+
+    -- 6. Log the interaction
+    INSERT INTO query_logs (
+        user_query, 
+        retrieved_chunks, 
+        response_text, 
+        execution_time_ms, 
+        model_used
+    )
+    VALUES (
+        :user_question,
+        :chunks_retrieved,
+        :final_answer,
+        DATEDIFF(MILLISECOND, :start_time, :end_time),
+        :model_name
+    );
+
+    -- 7. Return results to user
+    RETURN TABLE(rag_result);
+END;
+';
+
+CREATE OR REPLACE PROCEDURE CORTEX_RAG_DB.RAG_SCHEMA.ASK_QUESTION("USER_QUESTION" VARCHAR, "TOP_K" NUMBER(38,0), "MODEL_NAME" VARCHAR)
+RETURNS TABLE ("ANSWER" VARCHAR, "SOURCES" ARRAY, "QUERY" VARCHAR)
+LANGUAGE SQL
+EXECUTE AS OWNER
+AS '
+DECLARE
+    context_text TEXT DEFAULT '''';
+    sources_array ARRAY;
+    final_answer TEXT;
+BEGIN
+    -- Create temp table for relevant chunks
+    CREATE TEMPORARY TABLE IF NOT EXISTS temp_chunks AS
+        SELECT 
+            doc_name,
+            chunk_text,
+            chunk_index,
+            VECTOR_COSINE_SIMILARITY(
+                embedding, 
+                SNOWFLAKE.CORTEX.EMBED_TEXT_768(''snowflake-arctic-embed-m'', :user_question)
+            ) as similarity_score
+        FROM documents
+        WHERE VECTOR_COSINE_SIMILARITY(
+                embedding, 
+                SNOWFLAKE.CORTEX.EMBED_TEXT_768(''snowflake-arctic-embed-m'', :user_question)
+            ) >= 0.3
+        ORDER BY similarity_score DESC
+        LIMIT :top_k;
+    
+    -- Aggregate context and sources
+    LET aggregated RESULTSET := (
+        SELECT 
+            LISTAGG(
+                ''[Source: '' || doc_name || '', Chunk '' || chunk_index || '']\\n'' || chunk_text, 
+                ''\\n\\n''
+            ) as full_context,
+            ARRAY_AGG(
+                OBJECT_CONSTRUCT(
+                    ''document'', doc_name,
+                    ''chunk'', chunk_index,
+                    ''similarity'', ROUND(similarity_score, 3)
+                )
+            ) as all_sources
+        FROM temp_chunks
+    );
+    
+    -- Extract results
+    LET c CURSOR FOR aggregated;
+    OPEN c;
+    FETCH c INTO context_text, sources_array;
+    CLOSE c;
+    
+    -- Generate answer
+    final_answer := SNOWFLAKE.CORTEX.COMPLETE(
+        :model_name,
+        ''You are a helpful assistant. Answer the question based only on the following context. '' ||
+        ''If the answer is not in the context, say "I cannot find this information in the provided documents."\\n\\n'' ||
+        ''Context:\\n'' || IFNULL(:context_text, '''') || 
+        ''\\n\\nQuestion: '' || :user_question || 
+        ''\\n\\nAnswer:''
+    );
+    
+    -- Clean up temp table
+    DROP TABLE IF EXISTS temp_chunks;
+    
+    -- Return results
+    LET final_result RESULTSET := (
+        SELECT 
+            :final_answer as answer,
+            :sources_array as sources,
+            :user_question as query
+    );
+    
+    RETURN TABLE(final_result);
+END;
+';
+
+CREATE OR REPLACE FUNCTION CORTEX_RAG_DB.RAG_SCHEMA.CHUNK_RESUME_SIMPLE("CONTENT" VARCHAR)
+RETURNS TABLE ("CHUNK_TEXT" VARCHAR, "CHUNK_INDEX" NUMBER(38,0), "SECTION_NAME" VARCHAR)
+LANGUAGE SQL
+AS '
+WITH doc_lines AS (
+    SELECT 
+        SEQ4() as line_num,
+        INDEX as line_index,
+        VALUE as line_text
+    FROM TABLE(SPLIT_TO_TABLE(CONTENT, ''
+''))
+),
+section_markers AS (
+    SELECT 
+        line_num,
+        line_text,
+        CASE 
+            WHEN UPPER(line_text) LIKE ''%PROFESSIONAL SUMMARY%'' THEN ''PROFESSIONAL_SUMMARY''
+            WHEN UPPER(line_text) LIKE ''%TECHNICAL SKILL%'' THEN ''TECHNICAL_SKILLS''
+            WHEN UPPER(line_text) LIKE ''%EXPERIENCE%'' THEN ''EXPERIENCE''
+            WHEN UPPER(line_text) LIKE ''%PROFESSIONAL DEVELOPMENT%'' THEN ''PROFESSIONAL_DEVELOPMENT''
+            WHEN UPPER(line_text) LIKE ''%EDUCATION%'' THEN ''EDUCATION''
+            ELSE NULL
+        END as section_name
+    FROM doc_lines
+),
+section_groups AS (
+    SELECT 
+        line_num,
+        line_text,
+        section_name,
+        COUNT(section_name) OVER (ORDER BY line_num) as section_group
+    FROM section_markers
+),
+section_contents AS (
+    SELECT 
+        MAX(section_name) as section_name,
+        LISTAGG(line_text, ''
+'') WITHIN GROUP (ORDER BY line_num) as section_text,
+        MIN(section_group) as section_id
+    FROM section_groups
+    GROUP BY section_group
+    HAVING MAX(section_name) IS NOT NULL
+)
+SELECT 
+    section_text as chunk_text,
+    section_id as chunk_index,
+    section_name
+FROM section_contents
+WHERE LENGTH(TRIM(section_text)) > 50
+';
+
+CREATE OR REPLACE FUNCTION CORTEX_RAG_DB.RAG_SCHEMA.CHUNK_TEXT("CONTENT" VARCHAR, "CHUNK_SIZE" NUMBER(38,0), "CHUNK_OVERLAP" NUMBER(38,0))
+RETURNS TABLE ("CHUNK_TEXT" VARCHAR, "CHUNK_INDEX" NUMBER(38,0))
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.9'
+HANDLER = 'chunk_handler'
+AS '
+class chunk_handler:
+    def process(self, content, chunk_size, chunk_overlap):
+        if not content:
+            return
+        
+        chunks = []
+        start = 0
+        chunk_idx = 0
+        
+        while start < len(content):
+            end = min(start + chunk_size, len(content))
+            chunk = content[start:end]
+            
+            # Try to break at sentence boundary
+            if end < len(content):
+                for delimiter in [''. '', ''.\\n'', ''! '', ''?\\n'']:
+                    last_delim = chunk.rfind(delimiter)
+                    if last_delim > chunk_size / 2:
+                        end = start + last_delim + len(delimiter)
+                        chunk = content[start:end]
+                        break
+            
+            if chunk.strip():
+                yield (chunk.strip(), chunk_idx)
+                chunk_idx += 1
+            
+            start = end - chunk_overlap
+            if start >= len(content):
+                break
+';
+
+CREATE OR REPLACE FUNCTION CORTEX_RAG_DB.RAG_SCHEMA.CHUNK_TEXT_PYTHON("CONTENT" VARCHAR, "CHUNK_SIZE" NUMBER(38,0), "CHUNK_OVERLAP" NUMBER(38,0))
+RETURNS TABLE ("CHUNK_TEXT" VARCHAR, "CHUNK_INDEX" NUMBER(38,0))
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.10'
+HANDLER = 'ChunkText'
+AS '
+class ChunkText:
+    def process(self, content: str, chunk_size: int, chunk_overlap: int):
+        if not content or not content.strip():
+            return
+            
+        start = 0
+        chunk_idx = 0
+        content_length = len(content)
+        
+        while start < content_length:
+            # Calculate end position
+            end = min(start + chunk_size, content_length)
+            
+            # Extract chunk
+            chunk = content[start:end]
+            
+            # Try to break at natural boundaries if we''re not at the end
+            if end < content_length:
+                # Prefer sentence boundaries
+                for delimiter in [''. '', ''.\\n'', ''! '', ''? '', ''\\n\\n'', ''\\n'']:
+                    last_delim = chunk.rfind(delimiter)
+                    if last_delim > chunk_size * 0.4:  # 40% threshold for breaking
+                        end = start + last_delim + len(delimiter)
+                        chunk = content[start:end]
+                        break
+            
+            # Only yield non-empty chunks
+            clean_chunk = chunk.strip()
+            if clean_chunk:
+                yield (clean_chunk, chunk_idx)
+                chunk_idx += 1
+            
+            # Move start position, considering overlap
+            start = end - chunk_overlap
+            
+            # Safety check to prevent infinite loops
+            if start >= content_length or chunk_idx > 1000:  # Max 1000 chunks per doc
+                break
+';
+
+CREATE OR REPLACE FUNCTION CORTEX_RAG_DB.RAG_SCHEMA.CHUNK_TEXT_SQL("CONTENT" VARCHAR, "CHUNK_SIZE" NUMBER(38,0), "CHUNK_OVERLAP" NUMBER(38,0))
+RETURNS TABLE ("CHUNK_TEXT" VARCHAR, "CHUNK_INDEX" NUMBER(38,0))
+LANGUAGE SQL
+AS '
+WITH chunks AS (
+    SELECT 
+        SUBSTR(content, 
+               GREATEST(1, (seq - 1) * (chunk_size - chunk_overlap) + 1), 
+               chunk_size) as chunk_text,
+        seq as chunk_index
+    FROM (
+        SELECT SEQ4() as seq
+        FROM TABLE(GENERATOR(ROWCOUNT => 100))  -- Max 100 chunks per doc
+        WHERE (seq - 1) * (chunk_size - chunk_overlap) + 1 <= LENGTH(content)
+    )
+)
+SELECT chunk_text, chunk_index
+FROM chunks
+WHERE LENGTH(TRIM(chunk_text)) > 0
+';
